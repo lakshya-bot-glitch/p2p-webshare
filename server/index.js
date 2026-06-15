@@ -55,32 +55,26 @@ io.on('connection', (socket) => {
     console.log(`Receiver joined room: ${roomId}`);
   });
 
-  socket.on('file-chunk', ({ roomId, index, chunk, name, size, type }) => {
+  socket.on('offer', ({ roomId, offer }) => {
     const room = rooms.get(roomId);
-    if (!room || socket.id !== room.sender) {
-      return;
-    }
-
-    relayToReceiver(roomId, 'file-chunk', {
-      index,
-      chunk,
-      ...(index === 0 ? { name, size, type } : {}),
-    });
+    if (!room || socket.id !== room.sender) return;
+    relayToReceiver(roomId, 'offer', { offer });
   });
 
-  socket.on('file-done', ({ roomId, name, size, type, totalChunks }) => {
+  socket.on('answer', ({ roomId, answer }) => {
     const room = rooms.get(roomId);
-    if (!room || socket.id !== room.sender) {
-      return;
-    }
+    if (!room || socket.id !== room.receiver) return;
+    io.to(room.sender).emit('answer', { answer });
+  });
 
-    relayToReceiver(roomId, 'file-done', {
-      name,
-      size,
-      type,
-      totalChunks,
-    });
-    console.log(`File transfer complete in room: ${roomId}`);
+  socket.on('ice-candidate', ({ roomId, candidate }) => {
+    const room = rooms.get(roomId);
+    if (!room) return;
+    
+    const target = socket.id === room.sender ? room.receiver : room.sender;
+    if (target) {
+      io.to(target).emit('ice-candidate', { candidate });
+    }
   });
 
   socket.on('disconnect', () => {

@@ -1,5 +1,7 @@
 export function ProgressBar({ progress = 0, transferSpeed = 0 }) {
-  const safeProgress = Math.min(100, Math.max(0, progress));
+  const safeProgress = Math.min(100, Math.max(0, Number(progress) || 0));
+
+  console.log('Progress:', safeProgress);
 
   return (
     <div className="w-full rounded-2xl border border-gray-800 bg-gray-900 p-4 shadow-lg">
@@ -13,10 +15,17 @@ export function ProgressBar({ progress = 0, transferSpeed = 0 }) {
         </span>
       </div>
 
-      <div className="h-3 w-full overflow-hidden rounded-full bg-gray-800">
+      <div
+        className="overflow-hidden rounded-full bg-gray-800"
+        style={{ height: '12px', width: '100%' }}
+      >
         <div
-          className="h-full rounded-full bg-gradient-to-r from-blue-500 via-sky-500 to-cyan-400 transition-all duration-500 ease-out"
-          style={{ width: `${safeProgress}%` }}
+          className="rounded-full bg-gradient-to-r from-blue-500 via-sky-500 to-cyan-400"
+          style={{
+            height: '12px',
+            width: `${safeProgress}%`,
+            transition: 'width 0.3s ease-out',
+          }}
         />
       </div>
 

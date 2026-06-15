@@ -24,10 +24,13 @@ export function useWebRTC({ isSender, roomId: inputRoomId, file }) {
   const [error, setError] = useState(null);
 
   const socketRef = useRef(null);
+  const peerConnectionRef = useRef(null);
+  const dataChannelRef = useRef(null);
   const activeRoomIdRef = useRef(null);
   const fileRef = useRef(file);
   const receiverJoinedRef = useRef(false);
   const transferStartedRef = useRef(false);
+  const pendingCandidatesRef = useRef([]);
   const isSenderRef = useRef(isSender);
   const inputRoomIdRef = useRef(inputRoomId);
   const speedTrackerRef = useRef({ bytes: 0, lastTime: Date.now() });
@@ -101,31 +104,38 @@ export function useWebRTC({ isSender, roomId: inputRoomId, file }) {
   }, []);
 
   const sendFile = useCallback(
-    async (socket, targetFile, currentRoomId) => {
+    async (dataChannel, targetFile) => {
       setConnectionStatus('transferring');
       resetSpeedTracker();
 
-      const fileBuffer = await targetFile.arrayBuffer();
-      const fileHash = await computeSHA256(fileBuffer);
+      dataChannel.send(JSON.stringify({
+        type: 'metadata',
+        name: targetFile.name,
+        size: targetFile.size,
+        fileType: targetFile.type || 'application/octet-stream'
+      }));
 
       let offset = 0;
       let index = 0;
+      const sentChunks = [];
+
+      // Set threshold to 1MB to keep pipeline full without overflowing
+      dataChannel.bufferedAmountLowThreshold = 1024 * 1024;
 
       while (offset < targetFile.size) {
-        const chunk = await readFileChunk(targetFile, offset);
+        if (dataChannel.bufferedAmount > dataChannel.bufferedAmountLowThreshold) {
+          await new Promise((resolve) => {
+            const listener = () => {
+              dataChannel.removeEventListener('bufferedamountlow', listener);
+              resolve();
+            };
+            dataChannel.addEventListener('bufferedamountlow', listener);
+          });
+        }
 
-        socket.emit('file-chunk', {
-          roomId: currentRoomId,
-          index,
-          chunk,
-          ...(index === 0
-            ? {
-                name: targetFile.name,
-                size: targetFile.size,
-                type: targetFile.type || 'application/octet-stream',
-              }
-            : {}),
-        });
+        const chunk = await readFileChunk(targetFile, offset);
+        sentChunks.push(chunk);
+        dataChannel.send(chunk);
 
         offset += chunk.byteLength;
         index += 1;
@@ -133,14 +143,15 @@ export function useWebRTC({ isSender, roomId: inputRoomId, file }) {
         setProgress(Math.min(100, Math.round((offset / targetFile.size) * 100)));
       }
 
-      socket.emit('file-done', {
-        roomId: currentRoomId,
-        name: targetFile.name,
-        size: targetFile.size,
-        type: targetFile.type || 'application/octet-stream',
+      // Compute hash AFTER sending all chunks — doesn't block the send loop
+      const fullBuffer = await new Blob(sentChunks).arrayBuffer();
+      const fileHash = await computeSHA256(fullBuffer);
+
+      dataChannel.send(JSON.stringify({
+        type: 'done',
         totalChunks: index,
         hash: fileHash,
-      });
+      }));
 
       setProgress(100);
       setConnectionStatus('done');
@@ -148,33 +159,44 @@ export function useWebRTC({ isSender, roomId: inputRoomId, file }) {
     [readFileChunk, resetSpeedTracker, updateTransferSpeed]
   );
 
-  const handleFileChunk = useCallback(
-    ({ index, chunk, name, size, type }) => {
-      const buffer = toArrayBuffer(chunk);
-      if (!buffer) {
-        return;
+  const handleDataChannelMessage = useCallback(
+    (event) => {
+      if (typeof event.data === 'string') {
+        const payload = JSON.parse(event.data);
+        if (payload.type === 'metadata') {
+          const state = receiveStateRef.current;
+          state.chunks = [];
+          state.received = 0;
+          state.totalSize = payload.size ?? 0;
+          state.fileName = payload.name ?? 'download';
+          state.fileType = payload.fileType ?? 'application/octet-stream';
+          setConnectionStatus('transferring');
+          resetSpeedTracker();
+        } else if (payload.type === 'done') {
+          handlersRef.current.handleFileDone({
+            name: receiveStateRef.current.fileName,
+            size: receiveStateRef.current.totalSize,
+            type: receiveStateRef.current.fileType,
+            totalChunks: payload.totalChunks,
+            hash: payload.hash
+          });
+        }
+      } else {
+        const buffer = toArrayBuffer(event.data);
+        if (!buffer) {
+          return;
+        }
+
+        const state = receiveStateRef.current;
+        state.chunks.push(buffer);
+        state.received += buffer.byteLength;
+
+        if (state.totalSize > 0) {
+          setProgress(Math.min(100, Math.round((state.received / state.totalSize) * 100)));
+        }
+
+        updateTransferSpeed(buffer.byteLength);
       }
-
-      const state = receiveStateRef.current;
-
-      if (index === 0) {
-        state.chunks = [];
-        state.received = 0;
-        state.totalSize = size ?? 0;
-        state.fileName = name ?? 'download';
-        state.fileType = type ?? 'application/octet-stream';
-        setConnectionStatus('transferring');
-        resetSpeedTracker();
-      }
-
-      state.chunks.push(buffer);
-      state.received += buffer.byteLength;
-
-      if (state.totalSize > 0) {
-        setProgress(Math.min(100, Math.round((state.received / state.totalSize) * 100)));
-      }
-
-      updateTransferSpeed(buffer.byteLength);
     },
     [resetSpeedTracker, toArrayBuffer, updateTransferSpeed]
   );
@@ -212,7 +234,7 @@ export function useWebRTC({ isSender, roomId: inputRoomId, file }) {
 
   handlersRef.current = {
     sendFile,
-    handleFileChunk,
+    handleDataChannelMessage,
     handleFileDone,
     setFailure,
   };
@@ -227,16 +249,14 @@ export function useWebRTC({ isSender, roomId: inputRoomId, file }) {
       return;
     }
 
-    const socket = socketRef.current;
-    const currentRoomId = activeRoomIdRef.current;
-
-    if (!socket || !currentRoomId) {
+    const dc = dataChannelRef.current;
+    if (!dc || dc.readyState !== 'open') {
       return;
     }
 
     transferStartedRef.current = true;
 
-    sendFile(socket, fileRef.current, currentRoomId).catch((sendError) => {
+    sendFile(dc, fileRef.current).catch((sendError) => {
       transferStartedRef.current = false;
       setFailure(sendError.message ?? 'Failed to send file');
     });
@@ -294,20 +314,130 @@ export function useWebRTC({ isSender, roomId: inputRoomId, file }) {
 
     socket.on('room-joined', () => {
       setConnectionStatus('connected');
+      
+      const pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+      peerConnectionRef.current = pc;
+
+      pc.onicecandidate = (event) => {
+        if (event.candidate) {
+          socket.emit('ice-candidate', { 
+            roomId: activeRoomIdRef.current, 
+            candidate: {
+              candidate: event.candidate.candidate,
+              sdpMid: event.candidate.sdpMid,
+              sdpMLineIndex: event.candidate.sdpMLineIndex
+            } 
+          });
+        }
+      };
+
+      pc.onconnectionstatechange = () => {
+        if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed') {
+          handlersRef.current.setFailure('Peer disconnected');
+        }
+      };
+
+      pc.ondatachannel = (event) => {
+        dataChannelRef.current = event.channel;
+        event.channel.binaryType = 'arraybuffer';
+        event.channel.onmessage = (e) => handlersRef.current.handleDataChannelMessage(e);
+      };
     });
 
-    socket.on('peer-joined', () => {
+    socket.on('peer-joined', async () => {
       receiverJoinedRef.current = true;
       setConnectionStatus('connected');
-      tryStartSenderTransferRef.current();
+
+      const pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+      peerConnectionRef.current = pc;
+
+      pc.onicecandidate = (event) => {
+        if (event.candidate) {
+          socket.emit('ice-candidate', { 
+            roomId: activeRoomIdRef.current, 
+            candidate: {
+              candidate: event.candidate.candidate,
+              sdpMid: event.candidate.sdpMid,
+              sdpMLineIndex: event.candidate.sdpMLineIndex
+            } 
+          });
+        }
+      };
+
+      pc.onconnectionstatechange = () => {
+        if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed') {
+          handlersRef.current.setFailure('Peer disconnected');
+        }
+      };
+
+      const dc = pc.createDataChannel('fileTransfer');
+      dataChannelRef.current = dc;
+
+      dc.onopen = () => {
+        tryStartSenderTransferRef.current();
+      };
+
+      dc.onclose = () => {
+        console.log('Data channel closed');
+      };
+
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      socket.emit('offer', { 
+        roomId: activeRoomIdRef.current, 
+        offer: { type: offer.type, sdp: offer.sdp } 
+      });
     });
 
-    socket.on('file-chunk', (payload) => {
-      handlersRef.current.handleFileChunk(payload);
+    socket.on('offer', async ({ offer }) => {
+      const pc = peerConnectionRef.current;
+      if (!pc) return;
+      try {
+        await pc.setRemoteDescription(new RTCSessionDescription(offer));
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        socket.emit('answer', { 
+          roomId: activeRoomIdRef.current, 
+          answer: { type: answer.type, sdp: answer.sdp } 
+        });
+
+        for (const candidate of pendingCandidatesRef.current) {
+          await pc.addIceCandidate(candidate);
+        }
+        pendingCandidatesRef.current = [];
+      } catch (err) {
+        console.error('Error handling offer:', err);
+      }
     });
 
-    socket.on('file-done', (payload) => {
-      handlersRef.current.handleFileDone(payload);
+    socket.on('answer', async ({ answer }) => {
+      const pc = peerConnectionRef.current;
+      if (!pc) return;
+      try {
+        await pc.setRemoteDescription(new RTCSessionDescription(answer));
+
+        for (const candidate of pendingCandidatesRef.current) {
+          await pc.addIceCandidate(candidate);
+        }
+        pendingCandidatesRef.current = [];
+      } catch (err) {
+        console.error('Error handling answer:', err);
+      }
+    });
+
+    socket.on('ice-candidate', async ({ candidate }) => {
+      const pc = peerConnectionRef.current;
+      if (!pc) return;
+      try {
+        const rtcCandidate = new RTCIceCandidate(candidate);
+        if (pc.remoteDescription && pc.remoteDescription.type) {
+          await pc.addIceCandidate(rtcCandidate);
+        } else {
+          pendingCandidatesRef.current.push(rtcCandidate);
+        }
+      } catch (err) {
+        console.error('Error adding ice candidate:', err);
+      }
     });
 
     socket.on('peer-disconnected', () => {
@@ -326,9 +456,14 @@ export function useWebRTC({ isSender, roomId: inputRoomId, file }) {
       socket.removeAllListeners();
       socket.disconnect();
       socketRef.current = null;
+      if (peerConnectionRef.current) {
+        peerConnectionRef.current.close();
+        peerConnectionRef.current = null;
+      }
       activeRoomIdRef.current = null;
       receiverJoinedRef.current = false;
       transferStartedRef.current = false;
+      pendingCandidatesRef.current = [];
     };
   }, [setFailure]);
 
@@ -349,4 +484,4 @@ export function useWebRTC({ isSender, roomId: inputRoomId, file }) {
     roomId,
     error,
   };
-};
+}
